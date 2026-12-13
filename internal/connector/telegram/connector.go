@@ -11,6 +11,7 @@ import (
 
 	"github.com/gotd/td/telegram"
 	"github.com/gotd/td/tg"
+	"github.com/gotd/td/tgerr"
 	"github.com/muty/nexus/internal/connector"
 	"github.com/muty/nexus/internal/model"
 	"github.com/muty/nexus/internal/pipeline/extractor"
@@ -356,6 +357,11 @@ func (c *Connector) streamGroupChats(ctx context.Context, api telegramAPI, dl me
 			return ctx.Err()
 		}
 		if err := c.streamChat(ctx, api, dl, inputPeer, chatName, chatID, userMap, selfID, 0, sinceDate, totalEstimate, items); err != nil {
+			// A flood limit applies to the RPC method, not just this chat.
+			// Stop rather than issuing the same method for another peer.
+			if _, flood := tgerr.AsFloodWait(err); flood || ctx.Err() != nil {
+				return err
+			}
 			// Best-effort: one chat's pagination failing shouldn't halt
 			// the whole sync, but it must block the cursor from advancing
 			// so this chat's delta is retried next run. Surface the error
@@ -395,6 +401,9 @@ func (c *Connector) streamPrivateChats(ctx context.Context, api telegramAPI, dl 
 			return ctx.Err()
 		}
 		if err := c.streamChat(ctx, api, dl, inputPeer, chatName, chatID, userMap, selfID, u.ID, sinceDate, totalEstimate, items); err != nil {
+			if _, flood := tgerr.AsFloodWait(err); flood || ctx.Err() != nil {
+				return err
+			}
 			// Best-effort per chat; block the cursor so this DM's delta
 			// is retried next run (see streamWithAPI). Surface the error
 			// through the stream so it's logged and counted in the
@@ -442,11 +451,14 @@ func fetchAllDialogs(ctx context.Context, api telegramAPI) ([]tg.ChatClass, []tg
 		if err := ctx.Err(); err != nil {
 			return nil, nil, err
 		}
-		dialogs, err := api.MessagesGetDialogs(ctx, &tg.MessagesGetDialogsRequest{
+		req := &tg.MessagesGetDialogsRequest{
 			OffsetDate: offsetDate,
 			OffsetID:   offsetID,
 			OffsetPeer: offsetPeer,
 			Limit:      dialogPageLimit,
+		}
+		dialogs, err := retryFloodWait(ctx, func() (tg.MessagesDialogsClass, error) {
+			return api.MessagesGetDialogs(ctx, req)
 		})
 		if err != nil {
 			return nil, nil, err
@@ -695,7 +707,9 @@ func (c *Connector) collectChatHistory(ctx context.Context, api telegramAPI, inp
 		if ctx.Err() != nil {
 			return nil, nil, ctx.Err()
 		}
-		result, err := api.MessagesGetHistory(ctx, req)
+		result, err := retryFloodWait(ctx, func() (tg.MessagesMessagesClass, error) {
+			return api.MessagesGetHistory(ctx, req)
+		})
 		if err != nil {
 			return nil, nil, err
 		}
